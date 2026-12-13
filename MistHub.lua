@@ -1,7 +1,7 @@
 --[[
 
     Milenium Library
-   
+    
 ]]
 
 -- Variables 
@@ -161,8 +161,7 @@
     local fonts = {}; do
         function Register_Font(Name, Weight, Style, Asset)
             if not isfile(Asset.Id) then
-                local data = type(Asset.Font) == "function" and Asset.Font() or Asset.Font
-                writefile(Asset.Id, data)
+                writefile(Asset.Id, Asset.Font)
             end
 
             if isfile(Name .. ".font") then
@@ -188,12 +187,12 @@
         
         local Medium = Register_Font("Medium", 200, "Normal", {
             Id = "Medium.ttf",
-            Font = function() return game:HttpGet("https://github.com/i77lhm/storage/raw/refs/heads/main/fonts/Inter_28pt-Medium.ttf") end,
+            Font = game:HttpGet("https://github.com/i77lhm/storage/raw/refs/heads/main/fonts/Inter_28pt-Medium.ttf"),
         })
 
         local SemiBold = Register_Font("SemiBold", 200, "Normal", {
             Id = "SemiBold.ttf",
-            Font = function() return game:HttpGet("https://github.com/i77lhm/storage/raw/refs/heads/main/fonts/Inter_28pt-SemiBold.ttf") end,
+            Font = game:HttpGet("https://github.com/i77lhm/storage/raw/refs/heads/main/fonts/Inter_28pt-SemiBold.ttf"),
         })
 
         fonts = {
@@ -1458,11 +1457,12 @@
                     Text = cfg.name;
                     Parent = items[ "toggle" ];
                     Name = "\0";
-                    Size = dim2(1, 0, 0, 0);
+                    Size = dim2(1, -56, 0, 0);
                     BackgroundTransparency = 1;
                     TextXAlignment = Enum.TextXAlignment.Left;
                     BorderSizePixel = 0;
-                    AutomaticSize = Enum.AutomaticSize.XY;
+                    AutomaticSize = Enum.AutomaticSize.Y;
+                    TextWrapped = true;
                     TextSize = 16;
                     BackgroundColor3 = rgb(255, 255, 255)
                 });
@@ -4725,6 +4725,332 @@ local function run_object_esp(lib)
             default = 70,
             interval = 1,
             callback = function(v) fovValue = v end,
+        })
+
+        -- ===== Auto Skill Check (Player tab) =====
+        -- PlayerGui.HUD.Skillcheck: the bar has an "Indicator" that slides along the line and a "Safe" zone with a
+        -- "Perfect" frame inside it. Two modes (only one can be on at a time):
+        --   Legit   : taps Spacebar as soon as the Indicator reaches the Perfect frame
+        --   Perfect : taps Spacebar when the Indicator's centre crosses the middle of the Perfect frame
+        local okVIM, VIM = pcall(function() return game:GetService("VirtualInputManager") end)
+        if not okVIM then VIM = nil end
+
+        local autoLegit, autoPerfect = false, false
+        local LEAD = 0.04      -- seconds to press early, to make up for input latency (the "Press Lead" slider)
+        local COOLDOWN = 0.6   -- seconds between presses on the same skill check
+        local lastX, lastT, lastSide, lastPress = nil, 0, nil, 0
+
+        local function tapSpace()
+            task.spawn(function()
+                local ok = VIM and pcall(function() VIM:SendKeyEvent(true, Enum.KeyCode.Space, false, game) end)
+                if not ok and keypress then pcall(keypress, 0x20) end
+                task.wait(0.03)
+                local ok2 = VIM and pcall(function() VIM:SendKeyEvent(false, Enum.KeyCode.Space, false, game) end)
+                if not ok2 and keyrelease then pcall(keyrelease, 0x20) end
+            end)
+        end
+
+        local function activeSkillcheck()
+            local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            local hud = pg and pg:FindFirstChild("HUD")
+            if not hud then return nil end
+            for _, sc in ipairs(hud:GetChildren()) do
+                if sc.Name == "Skillcheck" and sc:IsA("GuiObject") and sc.Visible then
+                    local ind = sc:FindFirstChild("Indicator")
+                    local safe = sc:FindFirstChild("Safe")
+                    local perfect = safe and safe:FindFirstChild("Perfect")
+                    if ind and perfect and ind:IsA("GuiObject") and perfect:IsA("GuiObject") and perfect.Visible then
+                        return ind, perfect
+                    end
+                end
+            end
+            return nil
+        end
+
+        local function stepSkill()
+            if not autoLegit and not autoPerfect then lastX, lastSide = nil, nil return end
+            local ind, perfect = activeSkillcheck()
+            if not ind then lastX, lastSide = nil, nil return end
+
+            local now = os.clock()
+            local cx = ind.AbsolutePosition.X + ind.AbsoluteSize.X / 2
+            local vx = 0
+            if lastX and now > lastT then vx = (cx - lastX) / (now - lastT) end
+            lastX, lastT = cx, now
+
+            local px = perfect.AbsolutePosition.X
+            local pw = perfect.AbsoluteSize.X
+            local predicted = cx + vx * LEAD
+
+            if autoPerfect then
+                -- press the moment the (predicted) indicator centre crosses the middle of the Perfect frame
+                local side = predicted - (px + pw / 2)
+                local crossed = lastSide ~= nil and lastSide ~= 0 and (side == 0 or (lastSide < 0) ~= (side < 0))
+                lastSide = side
+                if crossed and math.abs(side) <= pw and now - lastPress > COOLDOWN then
+                    lastPress = now
+                    tapSpace()
+                end
+            elseif predicted >= px and predicted <= px + pw and now - lastPress > COOLDOWN then
+                lastPress = now
+                tapSpace()
+            end
+        end
+
+        -- UI: its own section on the Player page (right column)
+        local skillCol = playerPage:column({})
+        local skillSec = skillCol:section({
+            name = "Auto Skill Check",
+            side = "right",
+            size = 1,
+            default = true,
+            icon = "rbxassetid://139628202576511",
+        })
+
+        local legitToggle, perfectToggle -- forward-declared so each callback can switch the other one off
+
+        legitToggle = skillSec:toggle({
+            name = "Legit",
+            type = "toggle",
+            flag = "player_skillcheck_legit",
+            default = false,
+            callback = function(state)
+                autoLegit = state
+                lastX, lastSide = nil, nil
+                if state and perfectToggle and perfectToggle.enabled then
+                    perfectToggle.enabled = false
+                    perfectToggle.set(false)
+                end
+            end,
+        })
+
+        perfectToggle = skillSec:toggle({
+            name = "Perfect",
+            type = "toggle",
+            flag = "player_skillcheck_perfect",
+            default = false,
+            callback = function(state)
+                autoPerfect = state
+                lastX, lastSide = nil, nil
+                if state and legitToggle and legitToggle.enabled then
+                    legitToggle.enabled = false
+                    legitToggle.set(false)
+                end
+            end,
+        })
+
+        skillSec:slider({
+            name = "Press Lead",
+            flag = "player_skillcheck_lead",
+            suffix = " ms",
+            min = 0,
+            max = 250,
+            default = 40,
+            interval = 1,
+            callback = function(v) LEAD = v / 1000 end,
+        })
+
+        connect(RunService.RenderStepped, function() pcall(stepSkill) end)
+
+        -- ===== Visuals: Full Bright + Anti Lag =====
+        local Lighting = game:GetService("Lighting")
+        local Workspace = game:GetService("Workspace")
+
+        local visCol = playerPage:column({})
+        local visSec = visCol:section({
+            name = "Visuals",
+            side = "left",
+            size = 1,
+            default = true,
+            icon = "rbxassetid://139628202576511",
+        })
+
+        local fullBright, antiLag = false, false
+        local WHITE = Color3.new(1, 1, 1)
+
+        -- ---------- Lighting (shared by both features) ----------
+        -- What each feature forces on Lighting (nil = leave it alone).
+        local function forcedValue(k)
+            if fullBright then
+                if k == "Brightness" then return 2
+                elseif k == "ClockTime" then return 14
+                elseif k == "FogEnd" then return 1e6
+                elseif k == "GlobalShadows" then return false
+                elseif k == "Ambient" or k == "OutdoorAmbient" then return WHITE end
+            end
+            if antiLag and k == "GlobalShadows" then return false end
+            return nil
+        end
+
+        local LIGHT_PROPS = { "Brightness", "ClockTime", "FogEnd", "GlobalShadows", "Ambient", "OutdoorAmbient" }
+        local gameLighting = {} -- the value the GAME wants for each prop (kept up to date even while we override it)
+        local touched = {}      -- props we are currently overriding
+        for _, k in ipairs(LIGHT_PROPS) do
+            gameLighting[k] = Lighting[k]
+            connect(Lighting:GetPropertyChangedSignal(k), function()
+                local v, f = Lighting[k], forcedValue(k)
+                if f ~= nil and v == f then return end -- that's our own write
+                gameLighting[k] = v
+            end)
+        end
+
+        local atmosSaved = {}
+        local function applyLighting()
+            for _, k in ipairs(LIGHT_PROPS) do
+                local f = forcedValue(k)
+                if f ~= nil then
+                    touched[k] = true
+                    if Lighting[k] ~= f then Lighting[k] = f end
+                elseif touched[k] then
+                    touched[k] = nil
+                    Lighting[k] = gameLighting[k] -- put back whatever the game currently has
+                end
+            end
+
+            if fullBright then
+                for _, a in ipairs(Lighting:GetChildren()) do
+                    if a:IsA("Atmosphere") then
+                        if not atmosSaved[a] then atmosSaved[a] = { a.Density, a.Haze } end
+                        if a.Density ~= 0 then a.Density = 0 end
+                        if a.Haze ~= 0 then a.Haze = 0 end
+                    end
+                end
+            elseif next(atmosSaved) then
+                for a, v in pairs(atmosSaved) do
+                    if a.Parent then a.Density, a.Haze = v[1], v[2] end
+                end
+                atmosSaved = {}
+            end
+        end
+
+        local function refreshLighting() pcall(applyLighting) end
+
+        -- re-apply every frame while a feature is on (the game may keep resetting lighting)
+        connect(RunService.RenderStepped, function()
+            if fullBright or antiLag then refreshLighting() end
+        end)
+
+        -- ---------- Full Bright ----------
+        visSec:toggle({
+            name = "Full Bright",
+            type = "toggle",
+            flag = "visuals_fullbright",
+            default = false,
+            callback = function(state)
+                fullBright = state
+                refreshLighting() -- on: apply, off: restore
+            end,
+        })
+
+        -- ---------- Anti Lag ----------
+        local alSaved = {}      -- instance -> { prop = original value }
+        local alQuality = nil
+        local alConn = nil
+        local alToken = 0
+
+        local function alRemember(inst, prop)
+            local t = alSaved[inst]
+            if not t then t = {}; alSaved[inst] = t end
+            if t[prop] == nil then t[prop] = inst[prop] end
+        end
+
+        local function isCharacterPart(inst)
+            local m = inst:FindFirstAncestorOfClass("Model")
+            return m ~= nil and m:FindFirstChildOfClass("Humanoid") ~= nil
+        end
+
+        local function alProcess(inst)
+            if inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam")
+                or inst:IsA("Smoke") or inst:IsA("Fire") or inst:IsA("Sparkles")
+                or inst:IsA("PostEffect") or inst:IsA("BlurEffect") or inst:IsA("SunRaysEffect")
+                or inst:IsA("BloomEffect") or inst:IsA("DepthOfFieldEffect") then
+                alRemember(inst, "Enabled")
+                inst.Enabled = false
+            elseif inst:IsA("BasePart") then
+                alRemember(inst, "CastShadow")
+                inst.CastShadow = false
+                if not isCharacterPart(inst) and not inst:IsA("Terrain") then
+                    alRemember(inst, "Material")
+                    alRemember(inst, "Reflectance")
+                    inst.Material = Enum.Material.SmoothPlastic
+                    inst.Reflectance = 0
+                end
+            elseif inst:IsA("Decal") or inst:IsA("Texture") then
+                if not isCharacterPart(inst) then
+                    alRemember(inst, "Transparency")
+                    inst.Transparency = 1
+                end
+            end
+        end
+
+        local function alEnable()
+            alToken += 1
+            local token = alToken
+
+            -- engine quality
+            pcall(function()
+                local r = settings().Rendering
+                if alQuality == nil then alQuality = r.QualityLevel end
+                r.QualityLevel = Enum.QualityLevel.Level01
+            end)
+
+            -- anything new that spawns while it's on
+            if alConn then alConn:Disconnect() end
+            alConn = Workspace.DescendantAdded:Connect(function(d)
+                if antiLag then pcall(alProcess, d) end
+            end)
+            table.insert(connections, alConn)
+
+            -- existing stuff, in chunks so it doesn't freeze the game
+            task.spawn(function()
+                local n = 0
+                for _, d in ipairs(Workspace:GetDescendants()) do
+                    if not antiLag or token ~= alToken then return end
+                    pcall(alProcess, d)
+                    n += 1
+                    if n % 400 == 0 then task.wait() end
+                end
+                for _, d in ipairs(Lighting:GetDescendants()) do
+                    if not antiLag or token ~= alToken then return end
+                    pcall(alProcess, d)
+                end
+            end)
+        end
+
+        local function alDisable()
+            alToken += 1 -- stops any scan still running
+            if alConn then alConn:Disconnect(); alConn = nil end
+
+            if alQuality ~= nil then
+                pcall(function() settings().Rendering.QualityLevel = alQuality end)
+                alQuality = nil
+            end
+
+            -- put every changed instance back exactly as it was (in chunks)
+            local list = {}
+            for inst, props in pairs(alSaved) do list[#list + 1] = { inst, props } end
+            alSaved = {}
+            task.spawn(function()
+                for i, e in ipairs(list) do
+                    local inst, props = e[1], e[2]
+                    if inst.Parent then
+                        for prop, val in pairs(props) do pcall(function() inst[prop] = val end) end
+                    end
+                    if i % 400 == 0 then task.wait() end
+                end
+            end)
+        end
+
+        visSec:toggle({
+            name = "Anti Lag",
+            type = "toggle",
+            flag = "visuals_antilag",
+            default = false,
+            callback = function(state)
+                antiLag = state
+                if state then alEnable() else alDisable() end
+                refreshLighting() -- on: shadows off, off: restore the game's shadow setting
+            end,
         })
     end
 
