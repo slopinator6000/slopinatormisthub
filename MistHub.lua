@@ -4704,11 +4704,7 @@ local function run_object_esp(lib)
             end
         end
 
-        -- ===== Skip the out-of-stamina animation =====
-        -- While Infinite Stamina is on, the game's "tired" animation is stopped the moment it starts.
-        -- It is recognised by (1) its known ID, (2) common names,
-        -- or (3) learned: a never-before-seen animation that starts right when the game takes your sprint away.
-        -- Turn on "Log Animations" to print every animation that starts to the console (F9) and find the exact one.
+       
         lib.animSettings = lib.animSettings or { log = false, block = "" }
         local animSettings = lib.animSettings
 
@@ -4829,9 +4825,7 @@ local function run_object_esp(lib)
         end)
         pcall(hookAll)
 
-        -- ===== Stamina bar: keep it full while Infinite Stamina is on =====
-        -- The game drains/refills its own hidden stamina and animates the HUD bar (HUD > Stamina > Stamina), which
-        -- makes the bar jump around. We learn the bar's full size and hold it there while the toggle is on.
+        
         local barObj, barConn, peakSize
         local lastBarCheck, lastLearn = 0, 0
 
