@@ -1,7 +1,7 @@
 --[[
 
     Milenium Library
-    
+   
 ]]
 
 -- Variables 
@@ -4503,31 +4503,77 @@ local function run_object_esp(lib)
         end
         local function isStamina(n) return kindOf(n) > 0 end
 
+        -- Instant revert: the moment the game lowers a stamina value/attribute, put it straight back (so the HUD
+        -- percentage never gets a chance to show the drop). Also keeps the peak up to date.
+        local hookConns = {}
+        local function hookStamina()
+            for _, c in ipairs(hookConns) do c:Disconnect() end
+            hookConns = {}
+
+            for _, v in ipairs(staminaValues) do
+                table.insert(hookConns, v.Changed:Connect(function()
+                    local cur, peak = v.Value, peaks[v]
+                    if not peak or cur > peak then
+                        peaks[v] = cur
+                    elseif infStamina and cur < peak then
+                        v.Value = peak
+                    end
+                end))
+            end
+
+            for _, h in ipairs(staminaHolders) do
+                for name, val in pairs(h:GetAttributes()) do
+                    if type(val) == "number" and kindOf(name) == 1 then
+                        table.insert(hookConns, h:GetAttributeChangedSignal(name):Connect(function()
+                            local cur = h:GetAttribute(name)
+                            if type(cur) ~= "number" then return end
+                            local hp = peaks[h]
+                            if not hp then hp = {}; peaks[h] = hp end
+                            local peak = hp[name]
+                            if not peak or cur > peak then
+                                hp[name] = cur
+                            elseif infStamina and cur < peak then
+                                h:SetAttribute(name, peak)
+                            end
+                        end))
+                    end
+                end
+            end
+        end
+
         local function rescanStamina()
             local vals, holders = {}, {}
             local char = LocalPlayer.Character
 
-            local function consider(d)
+            local function considerValue(d)
                 if (d:IsA("NumberValue") or d:IsA("IntValue")) and isStamina(d.Name) then
                     table.insert(vals, d)
                 end
+            end
+            local function considerHolder(d)
                 if next(d:GetAttributes()) ~= nil then table.insert(holders, d) end
             end
 
             -- the player: skip the whole PlayerGui subtree (UI) instead of testing every descendant against it
             table.insert(holders, LocalPlayer)
             for _, c in ipairs(LocalPlayer:GetChildren()) do
-                consider(c)
+                considerValue(c)
+                considerHolder(c)
                 if not c:IsA("PlayerGui") then
-                    for _, d in ipairs(c:GetDescendants()) do consider(d) end
+                    for _, d in ipairs(c:GetDescendants()) do considerValue(d) end
                 end
             end
 
             if char then
                 table.insert(holders, char)
-                for _, d in ipairs(char:GetDescendants()) do consider(d) end
+                for _, c in ipairs(char:GetChildren()) do considerHolder(c) end
+                for _, d in ipairs(char:GetDescendants()) do
+                    considerValue(d)
+                    if d:IsA("Humanoid") then considerHolder(d) end
+                end
             end
             staminaValues, staminaHolders = vals, holders
+            hookStamina()
         end
 
         local function tick()
@@ -4575,18 +4621,16 @@ local function run_object_esp(lib)
         -- keep the stamina list fresh (respawns, late-loading values) and keep refilling
         task.spawn(function()
             while screenGui.Parent do
-                task.wait(infStamina and 1 or 3)
+                task.wait(infStamina and 5 or 3)
                 if infStamina or #staminaValues == 0 then pcall(rescanStamina) end
             end
         end)
-        -- refilling runs every frame; while the toggle is off it only keeps learning the peak values, so 4x/sec is plenty
+        -- refilling runs 20x/sec while on; while the toggle is off it only keeps learning the peak values, so 4x/sec is plenty
         local lastTick = 0
         connect(RunService.Heartbeat, function()
-            if not infStamina then
-                local now = os.clock()
-                if now - lastTick < 0.25 then return end
-                lastTick = now
-            end
+            local now = os.clock()
+            if not infStamina and now - lastTick < 0.25 then return end
+            lastTick = now
             pcall(tick)
         end)
         connect(LocalPlayer.CharacterAdded, function() task.wait(1) pcall(rescanStamina) end)
@@ -4603,6 +4647,7 @@ local function run_object_esp(lib)
         end
 
         local forcedSprint = false -- true while we're overriding WalkSpeed
+        local forcedAt = 0         -- os.clock() when the current override started
         local customSpeedOn, customSpeed, appliedSpeed = false, 16, nil -- WalkSpeed slider (appliedSpeed = the value we last wrote)
 
         local cachedHum
@@ -4647,6 +4692,7 @@ local function run_object_esp(lib)
             end
 
             if infStamina and sprintSpeed and hum.MoveDirection.Magnitude >= 0.1 and hum.WalkSpeed < sprintSpeed then
+                if not forcedSprint then forcedAt = os.clock() end
                 hum.WalkSpeed = sprintSpeed
                 forcedSprint = true
             end
@@ -4657,6 +4703,184 @@ local function run_object_esp(lib)
                 appliedSpeed = customSpeed
             end
         end
+
+        -- ===== Skip the out-of-stamina animation =====
+        -- While Infinite Stamina is on, the game's "tired" animation is stopped the moment it starts.
+        -- It is recognised by (1) its known ID, (2) common names,
+        -- or (3) learned: a never-before-seen animation that starts right when the game takes your sprint away.
+        -- Turn on "Log Animations" to print every animation that starts to the console (F9) and find the exact one.
+        lib.animSettings = lib.animSettings or { log = false, block = "" }
+        local animSettings = lib.animSettings
+
+        local TIRED_WORDS = { "tired", "exhaust", "stamina", "pant", "fatigue", "gasp", "winded", "outofbreath", "catchbreath" }
+        local TIRED_IDS = { "92659901025951" } -- ReplicatedStorage.Animations.No_Stamina
+        local tiredIds, seenIds = {}, {}
+        local verdict = setmetatable({}, { __mode = "k" }) -- track -> false once it has been checked and is fine
+        local hooked = {} -- Animator -> connection
+
+        local function trackKey(track)
+            local a = track.Animation
+            return a and a.AnimationId or track.Name
+        end
+
+        local function squash(str) return (string.lower(str):gsub("[%s_%-%.]", "")) end
+
+        local function nameLooksTired(track)
+            local key = tostring(trackKey(track))
+            for _, id in ipairs(TIRED_IDS) do
+                if string.find(key, id, 1, true) then return true end
+            end
+            local n = squash(track.Name .. (track.Animation and track.Animation.Name or ""))
+            for _, w in ipairs(TIRED_WORDS) do
+                if string.find(n, w, 1, true) then return true end
+            end
+            return false
+        end
+
+        -- matches the user's comma separated list against the track's name / animation name / animation id
+        local function inBlockList(track, key)
+            local list = animSettings.block
+            if type(list) ~= "string" or list == "" then return false end
+            local hay = squash(track.Name .. "|" .. (track.Animation and track.Animation.Name or "") .. "|" .. tostring(key))
+            for entry in string.gmatch(list, "[^,;\n]+") do
+                local e = squash((string.gsub(entry, "rbxassetid://", "")))
+                if e ~= "" and string.find(hay, e, 1, true) then return true end
+            end
+            return false
+        end
+
+        -- fresh = the track just started (only then is the "learn it" rule allowed to apply)
+        local function killIfTired(track, fresh)
+            if not fresh and verdict[track] == false then return end -- already checked, nothing to do
+            local key = trackKey(track)
+
+            if fresh and animSettings.log then
+                local hum = getHum()
+                print(string.format("[MistHub anim] name=%s | id=%s | priority=%s | looped=%s | shift=%s | moving=%s | forced=%s",
+                    tostring(track.Name), tostring(key), tostring(track.Priority), tostring(track.Looped),
+                    tostring(sprintHeld()), tostring(hum ~= nil and hum.MoveDirection.Magnitude >= 0.1), tostring(forcedSprint)))
+            end
+
+            if infStamina then
+                local tired = tiredIds[key] or inBlockList(track, key) or nameLooksTired(track)
+                if not tired and fresh and forcedSprint and not seenIds[key] and os.clock() - forcedAt < 0.6 then
+                    tired = true
+                end
+                if tired then
+                    if not tiredIds[key] then
+                        tiredIds[key] = true
+                        verdict = setmetatable({}, { __mode = "k" })
+                        print("[MistHub] Blocked out-of-stamina animation: " .. tostring(track.Name) .. " (" .. tostring(key) .. ")")
+                    end
+                    track:Stop(0)
+                    return
+                end
+            end
+            if fresh and not forcedSprint then seenIds[key] = true end
+            if not fresh then verdict[track] = false end
+        end
+
+        -- hook the character's Animators. A full scan only happens when the character spawns; the rest of
+        -- the time we just check the Humanoid's own Animator, so nothing heavy runs every frame.
+        local function hookAnimator(d)
+            if hooked[d] then return end
+            local c = d.AnimationPlayed:Connect(function(track) pcall(killIfTired, track, true) end)
+            hooked[d] = c
+            table.insert(connections, c)
+            for _, t in ipairs(d:GetPlayingAnimationTracks()) do seenIds[trackKey(t)] = true end
+        end
+
+        local function hookAll()
+            local char = LocalPlayer.Character
+            if not char then return end
+            for _, d in ipairs(char:GetDescendants()) do
+                if d:IsA("Animator") then hookAnimator(d) end
+            end
+        end
+
+        local function hookQuick()
+            local hum = getHum()
+            local animator = hum and hum:FindFirstChildOfClass("Animator")
+            if animator then hookAnimator(animator) end
+            for a, c in pairs(hooked) do
+                if not a:IsDescendantOf(game) then c:Disconnect(); hooked[a] = nil end
+            end
+        end
+
+        local function sweepTracks()
+            for a in pairs(hooked) do
+                for _, t in ipairs(a:GetPlayingAnimationTracks()) do killIfTired(t, false) end
+            end
+        end
+
+        local lastHook = 0
+        connect(RunService.RenderStepped, function()
+            if not infStamina then return end -- nothing to do while the toggle is off
+            local now = os.clock()
+            if now - lastHook > 1 then
+                lastHook = now
+                pcall(hookQuick)
+            end
+            pcall(sweepTracks)
+        end)
+        connect(LocalPlayer.CharacterAdded, function()
+            task.wait(2)
+            pcall(hookAll)
+        end)
+        pcall(hookAll)
+
+        -- ===== Stamina bar: keep it full while Infinite Stamina is on =====
+        -- The game drains/refills its own hidden stamina and animates the HUD bar (HUD > Stamina > Stamina), which
+        -- makes the bar jump around. We learn the bar's full size and hold it there while the toggle is on.
+        local barObj, barConn, peakSize
+        local lastBarCheck, lastLearn = 0, 0
+
+        local function findBar()
+            local pg = LocalPlayer:FindFirstChild("PlayerGui")
+            local hud = pg and pg:FindFirstChild("HUD")
+            local holder = hud and hud:FindFirstChild("Stamina")
+            local bar = holder and holder:FindFirstChild("Stamina")
+            if bar and bar:IsA("GuiObject") then return bar end
+        end
+
+        local function learnBar()
+            local sz = barObj.Size
+            if not peakSize then
+                peakSize = { sz.X.Scale, sz.X.Offset, sz.Y.Scale, sz.Y.Offset }
+            else
+                peakSize[1] = math.max(peakSize[1], sz.X.Scale)
+                peakSize[2] = math.max(peakSize[2], sz.X.Offset)
+                peakSize[3] = math.max(peakSize[3], sz.Y.Scale)
+                peakSize[4] = math.max(peakSize[4], sz.Y.Offset)
+            end
+        end
+
+        local function pinBar()
+            if not (infStamina and barObj and peakSize) then return end
+            local want = UDim2.new(peakSize[1], peakSize[2], peakSize[3], peakSize[4])
+            if barObj.Size ~= want then barObj.Size = want end
+        end
+
+        connect(RunService.RenderStepped, function()
+            local now = os.clock()
+            if not barObj or not barObj.Parent then
+                if now - lastBarCheck < 1 then return end
+                lastBarCheck = now
+                local b = findBar()
+                if not b then return end
+                barObj, peakSize = b, nil
+                if barConn then barConn:Disconnect() end
+                barConn = b:GetPropertyChangedSignal("Size"):Connect(function() pcall(pinBar) end) -- re-pin the instant the game moves it
+                table.insert(connections, barConn)
+            end
+            if infStamina then
+                pcall(learnBar)
+                pcall(pinBar)
+            elseif now - lastLearn > 0.25 then
+                lastLearn = now
+                pcall(learnBar) -- keep learning the full size while the toggle is off
+            end
+        end)
 
         connect(RunService.Stepped, function() pcall(keepSprint) end)
         connect(RunService.Heartbeat, function() pcall(keepSprint) end)
@@ -4860,7 +5084,7 @@ local function run_object_esp(lib)
         local visSec = visCol:section({
             name = "Visuals",
             side = "left",
-            size = 1,
+            size = 0.5,
             default = true,
             icon = "rbxassetid://139628202576511",
         })
@@ -5051,6 +5275,24 @@ local function run_object_esp(lib)
                 if state then alEnable() else alDisable() end
                 refreshLighting() -- on: shadows off, off: restore the game's shadow setting
             end,
+        })
+
+        -- ---------- Animations (used by Infinite Stamina's tired-animation blocker) ----------
+        local animSec = visCol:section({
+            name = "Animations",
+            side = "left",
+            size = 0.5,
+            default = true,
+            icon = "rbxassetid://139628202576511",
+        })
+        lib.animSettings = lib.animSettings or { log = false, block = "" }
+
+        animSec:toggle({
+            name = "Log Animations",
+            type = "toggle",
+            flag = "anim_log",
+            default = false,
+            callback = function(state) lib.animSettings.log = state end,
         })
     end
 
