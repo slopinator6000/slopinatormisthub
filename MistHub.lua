@@ -4704,7 +4704,11 @@ local function run_object_esp(lib)
             end
         end
 
-       
+        -- ===== Skip the out-of-stamina animation =====
+        -- While Infinite Stamina is on, the game's "tired" animation is stopped the moment it starts.
+        -- It is recognised by (1) its known ID, (2) common names,
+        -- or (3) learned: a never-before-seen animation that starts right when the game takes your sprint away.
+        -- Turn on "Log Animations" to print every animation that starts to the console (F9) and find the exact one.
         lib.animSettings = lib.animSettings or { log = false, block = "" }
         local animSettings = lib.animSettings
 
@@ -4825,7 +4829,9 @@ local function run_object_esp(lib)
         end)
         pcall(hookAll)
 
-        
+        -- ===== Stamina bar: keep it full while Infinite Stamina is on =====
+        -- The game drains/refills its own hidden stamina and animates the HUD bar (HUD > Stamina > Stamina), which
+        -- makes the bar jump around. We learn the bar's full size and hold it there while the toggle is on.
         local barObj, barConn, peakSize
         local lastBarCheck, lastLearn = 0, 0
 
@@ -4958,6 +4964,11 @@ local function run_object_esp(lib)
         local COOLDOWN = 0.6   -- seconds between presses on the same skill check
         local lastX, lastT, lastSide, lastPress = nil, 0, nil, 0
 
+        local UIS = game:GetService("UserInputService")
+        local GuiService = game:GetService("GuiService")
+        local isMobile = UIS.TouchEnabled and not UIS.KeyboardEnabled
+
+        -- PC: tap Spacebar
         local function tapSpace()
             task.spawn(function()
                 local ok = VIM and pcall(function() VIM:SendKeyEvent(true, Enum.KeyCode.Space, false, game) end)
@@ -4966,6 +4977,122 @@ local function run_object_esp(lib)
                 local ok2 = VIM and pcall(function() VIM:SendKeyEvent(false, Enum.KeyCode.Space, false, game) end)
                 if not ok2 and keyrelease then pcall(keyrelease, 0x20) end
             end)
+        end
+
+        -- Mobile: tap the skill check's "Btn" (the TAP HERE button).
+        -- The mobile UI has its own "Skillcheck" frame holding Btn, which can be a different frame from the one
+        -- holding the Indicator, so Btn is looked for in every visible HUD.Skillcheck.
+        local function findBtn()
+            local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            local hud = pg and pg:FindFirstChild("HUD")
+            if not hud then return nil end
+            local fallback
+            for _, sc in ipairs(hud:GetChildren()) do
+                if sc.Name == "Skillcheck" then
+                    local b = sc:FindFirstChild("Btn", true)
+                    if b and b:IsA("GuiObject") then
+                        if sc:IsA("GuiObject") and sc.Visible and b.Visible and b.AbsoluteSize.X > 0 then return b end
+                        fallback = fallback or b
+                    end
+                end
+            end
+            return fallback
+        end
+
+        local usedPath = nil
+        local function notePath(btn, path)
+            if usedPath ~= path then
+                usedPath = path
+                print(("[MistHub] mobile tap on %s (%s) via: %s"):format(btn:GetFullName(), btn.ClassName, path))
+            end
+        end
+
+        local function fakeInput(state, pos)
+            return {
+                UserInputType = Enum.UserInputType.Touch,
+                UserInputState = state,
+                KeyCode = Enum.KeyCode.Unknown,
+                Position = Vector3.new(pos.X, pos.Y, 0),
+                Delta = Vector3.new(0, 0, 0),
+            }
+        end
+
+        -- run the connections that are actually attached to a signal (so only what the game listens to is triggered)
+        local function runConnections(signal, ...)
+            if not getconnections then return 0 end
+            local ok, conns = pcall(getconnections, signal)
+            if not ok or type(conns) ~= "table" then return 0 end
+            local n = 0
+            for _, c in ipairs(conns) do
+                local args = table.pack(...)
+                local fired = pcall(function()
+                    if c.Function then c.Function(table.unpack(args, 1, args.n)) else c:Fire(table.unpack(args, 1, args.n)) end
+                end)
+                if fired then n += 1 end
+            end
+            return n
+        end
+
+        local touchCount = 0
+        local function tapBtn(btn)
+            local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
+            local gui = btn:FindFirstAncestorOfClass("ScreenGui")
+            local inset = (gui and gui.IgnoreGuiInset) and Vector2.zero or GuiService:GetGuiInset()
+
+            -- 1) the button's own click events (Btn itself, or a button inside it)
+            local targets = { btn }
+            for _, d in ipairs(btn:GetDescendants()) do
+                if d:IsA("GuiObject") then table.insert(targets, d) end
+            end
+            for _, t in ipairs(targets) do
+                if t:IsA("GuiButton") then
+                    if runConnections(t.Activated, fakeInput(Enum.UserInputState.Begin, pos), 1) > 0 then notePath(t, "Activated") return end
+                    if runConnections(t.MouseButton1Click) > 0 then notePath(t, "MouseButton1Click") return end
+                    if runConnections(t.MouseButton1Down, pos.X, pos.Y) > 0 then
+                        runConnections(t.MouseButton1Up, pos.X, pos.Y)
+                        notePath(t, "MouseButton1Down") return
+                    end
+                end
+                if runConnections(t.TouchTap, { Vector2.new(pos.X, pos.Y) }, false) > 0 then notePath(t, "TouchTap") return end
+            end
+
+            -- 2) a Frame that listens to raw input
+            for _, t in ipairs(targets) do
+                local n = runConnections(t.InputBegan, fakeInput(Enum.UserInputState.Begin, pos), false)
+                if n > 0 then
+                    task.wait(0.03)
+                    runConnections(t.InputEnded, fakeInput(Enum.UserInputState.End, pos), false)
+                    notePath(t, "InputBegan") return
+                end
+            end
+
+            -- 3) a real tap on screen
+            if VIM and VIM.SendTouchEvent then
+                touchCount += 1
+                local id = 800 + touchCount % 100
+                local p = pos + inset
+                local ok = pcall(function()
+                    VIM:SendTouchEvent(id, 0, p.X, p.Y)
+                    task.wait(0.03)
+                    VIM:SendTouchEvent(id, 2, p.X, p.Y)
+                end)
+                if ok then notePath(btn, "touch tap at " .. math.floor(p.X) .. "," .. math.floor(p.Y)) return end
+            end
+            if firesignal and btn:IsA("GuiButton") then
+                pcall(firesignal, btn.Activated)
+                notePath(btn, "firesignal Activated")
+            end
+        end
+
+        local function tapSkill()
+            if isMobile then
+                local btn = findBtn()
+                if btn then
+                    task.spawn(tapBtn, btn)
+                    return
+                end
+            end
+            tapSpace()
         end
 
         local function activeSkillcheck()
@@ -4978,7 +5105,7 @@ local function run_object_esp(lib)
                     local safe = sc:FindFirstChild("Safe")
                     local perfect = safe and safe:FindFirstChild("Perfect")
                     if ind and perfect and ind:IsA("GuiObject") and perfect:IsA("GuiObject") and perfect.Visible then
-                        return ind, perfect
+                        return ind, perfect, sc
                     end
                 end
             end
@@ -4987,7 +5114,7 @@ local function run_object_esp(lib)
 
         local function stepSkill()
             if not autoLegit and not autoPerfect then lastX, lastSide = nil, nil return end
-            local ind, perfect = activeSkillcheck()
+            local ind, perfect, sc = activeSkillcheck()
             if not ind then lastX, lastSide = nil, nil return end
 
             local now = os.clock()
@@ -5007,11 +5134,11 @@ local function run_object_esp(lib)
                 lastSide = side
                 if crossed and math.abs(side) <= pw and now - lastPress > COOLDOWN then
                     lastPress = now
-                    tapSpace()
+                    tapSkill()
                 end
             elseif predicted >= px and predicted <= px + pw and now - lastPress > COOLDOWN then
                 lastPress = now
-                tapSpace()
+                tapSkill()
             end
         end
 
