@@ -1,7 +1,7 @@
 --[[
 
     Milenium Library
-   
+  
 ]]
 
 -- Variables 
@@ -4642,8 +4642,55 @@ local function run_object_esp(lib)
         -- (Animations are left alone, the game / Animate script handles those.)
         local UIS = game:GetService("UserInputService")
 
+        -- Mobile: holding the on-screen sprint button (PlayerGui.HUD.Abilities.Sprint.Button) counts as holding Shift
+        local mobileSprintHeld = false
+        local sprintInput = nil        -- the touch/click currently holding the button
+        local sprintBtn, sprintBtnConn1, sprintBtnConn2
+
+        local function releaseMobileSprint()
+            mobileSprintHeld, sprintInput = false, nil
+        end
+
+        local function findSprintButton()
+            local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            local hud = pg and pg:FindFirstChild("HUD")
+            local abilities = hud and hud:FindFirstChild("Abilities")
+            local sprint = abilities and abilities:FindFirstChild("Sprint")
+            local btn = sprint and sprint:FindFirstChild("Button")
+            if btn and btn:IsA("GuiObject") then return btn end
+        end
+
+        local function hookSprintButton(btn)
+            if sprintBtnConn1 then sprintBtnConn1:Disconnect() end
+            if sprintBtnConn2 then sprintBtnConn2:Disconnect() end
+            sprintBtn = btn
+            releaseMobileSprint()
+            sprintBtnConn1 = btn.InputBegan:Connect(function(input)
+                if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+                    mobileSprintHeld, sprintInput = true, input
+                end
+            end)
+            -- released anywhere (even if the finger slid off the button)
+            sprintBtnConn2 = UIS.InputEnded:Connect(function(input)
+                if input == sprintInput then releaseMobileSprint() end
+            end)
+            table.insert(connections, sprintBtnConn1)
+            table.insert(connections, sprintBtnConn2)
+        end
+
+        task.spawn(function()
+            while screenGui.Parent do
+                task.wait(1)
+                if UIS.TouchEnabled then
+                    local btn = findSprintButton()
+                    if btn and btn ~= sprintBtn then pcall(hookSprintButton, btn) end
+                    if sprintBtn and not sprintBtn:IsDescendantOf(game) then sprintBtn = nil; releaseMobileSprint() end
+                end
+            end
+        end)
+
         local function sprintHeld()
-            return UIS:IsKeyDown(Enum.KeyCode.LeftShift) or UIS:IsKeyDown(Enum.KeyCode.RightShift)
+            return mobileSprintHeld or UIS:IsKeyDown(Enum.KeyCode.LeftShift) or UIS:IsKeyDown(Enum.KeyCode.RightShift)
         end
 
         local forcedSprint = false -- true while we're overriding WalkSpeed
